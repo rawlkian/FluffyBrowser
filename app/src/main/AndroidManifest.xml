@@ -2,6 +2,7 @@
     xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- The Thor's Android 13 build hides installed handlers for arbitrary schemes
          with a wildcard queries entry. Check the concrete URI at runtime. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"

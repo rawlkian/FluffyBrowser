@@ -33,10 +33,14 @@ final class SingleBrowserBar extends LinearLayout {
     private final ImageButton back;
     private final ImageButton forward;
     private final ImageButton reload;
+    private final ImageButton floatButton;
+    private final Drawable floatNormalFace;
+    private final Drawable floatActiveFace;
     private final Button tabs;
     private final Runnable showAddressKeyboard = this::showAddressKeyboard;
     private String currentAddress = "";
     private boolean addressKeyboardRequested;
+    private boolean floating;
 
     SingleBrowserBar(BrowserActivity browser) {
         super(browser);
@@ -49,6 +53,7 @@ final class SingleBrowserBar extends LinearLayout {
         back = addIcon(R.drawable.ic_single_back, "后退", ignored -> browser.goBack());
         forward = addIcon(R.drawable.ic_single_forward, "前进", ignored -> browser.goForward());
         reload = addIcon(R.drawable.ic_single_reload, "刷新", ignored -> browser.reload());
+        addIcon(R.drawable.ic_home, "主页", ignored -> browser.goHome());
 
         address = new EditText(browser);
         address.setHint("输入网址或搜索词");
@@ -96,6 +101,16 @@ final class SingleBrowserBar extends LinearLayout {
             return false;
         });
 
+        floatNormalFace = feedback(buttonFace());
+        floatActiveFace = feedback(insetFace(9, 0xff86a9d8, 0xffe6f1ff, 0xffd2e4fa));
+        floatButton = addIcon(R.drawable.ic_float_window, "悬浮模式", ignored -> browser.toggleFloating());
+        floatButton.setBackground(floatNormalFace);
+        floatButton.setOnLongClickListener(view -> {
+            blurAddress();
+            browser.collapseToBall();
+            return true;
+        });
+
         tabs = new Button(browser);
         tabs.setTextColor(0xff43367f);
         tabs.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12);
@@ -112,6 +127,8 @@ final class SingleBrowserBar extends LinearLayout {
         tabs.setBackground(feedback(tabFace));
         tabs.setPadding(0, dp(3), dp(2), 0);
         addAction(tabs, "标签页", ignored -> browser.showSingleTabs());
+        addIcon(R.drawable.ic_new_tab, "新建标签", ignored -> browser.newTab());
+        addIcon(R.drawable.ic_close_tab, "关闭当前标签", ignored -> browser.closeTab());
         addIcon(R.drawable.ic_files_more, "浏览器菜单", anchor -> showMenu(browser, anchor));
     }
 
@@ -123,6 +140,15 @@ final class SingleBrowserBar extends LinearLayout {
         setEnabled(reload, hasPage);
         tabs.setText(String.valueOf(tabCount));
         tabs.setContentDescription("标签页，已打开 " + tabCount + " 个");
+    }
+
+    void setFloating(boolean active) {
+        if (floating == active) return;
+        floating = active;
+        String label = active ? "退出悬浮模式" : "悬浮模式";
+        floatButton.setContentDescription(label);
+        floatButton.setTooltipText(label);
+        floatButton.setBackground(active ? floatActiveFace : floatNormalFace);
     }
 
     void blurAddress() {
@@ -173,18 +199,16 @@ final class SingleBrowserBar extends LinearLayout {
             items.add(new PearlMenu.Item(moveLabel, R.drawable.ic_files_swap, false,
                     browser::moveSingleScreen));
         }
-        items.add(new PearlMenu.Item("切换到双屏", R.drawable.ic_files_swap, false,
+        items.add(new PearlMenu.Item("切换到双屏", R.drawable.ic_dual_screen, false,
                 browser::toggleBrowsingMode));
         Collections.addAll(items,
-                new PearlMenu.Item("主页", R.drawable.ic_home, true, browser::goHome),
-                new PearlMenu.Item("新建标签", R.drawable.ic_new_tab, false, browser::newTab),
-                new PearlMenu.Item("关闭当前标签", R.drawable.ic_close_tab, false, browser::closeTab),
                 new PearlMenu.Item("收藏或移除当前页", R.drawable.ic_favorite, true, browser::toggleBookmark),
                 new PearlMenu.Item("书签", R.drawable.ic_bookmarks, false, browser::showBookmarks),
                 new PearlMenu.Item("历史", R.drawable.ic_history, false, browser::showHistory),
                 new PearlMenu.Item("下载", R.drawable.ic_files_document, false, browser::showDownloads),
                 new PearlMenu.Item("网页工具", R.drawable.ic_files_more, true, browser::showTools),
-                new PearlMenu.Item("设置", R.drawable.ic_settings, false, browser::showSettings));
+                new PearlMenu.Item("设置", R.drawable.ic_settings, false, browser::showSettings),
+                new PearlMenu.Item("关闭", R.drawable.ic_close_tab, true, browser::closeBrowserWindow));
         PearlMenu.show(anchor, false, items);
     }
 
@@ -221,7 +245,7 @@ final class SingleBrowserBar extends LinearLayout {
             blurAddress();
             action.onClick(view);
         });
-        addView(button, new LayoutParams(dp(48), -1));
+        addView(button, new LayoutParams(dp(44), -1));
     }
 
     private static void setEnabled(ImageButton button, boolean enabled) {

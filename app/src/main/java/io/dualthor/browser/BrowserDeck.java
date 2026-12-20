@@ -22,11 +22,16 @@ import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.os.Build;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.text.format.Formatter;
 import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
 import android.view.inputmethod.EditorInfo;
@@ -58,17 +63,18 @@ final class BrowserDeck extends FrameLayout {
     private static final int SHORTCUT_ICON_SIZE = 34;
 
     private final BrowserActivity browser;
-    private final boolean secondary;
     private final LinearLayout controls;
     private final LinearLayout tabs;
     private final TextView tabCount;
-    private final Button address;
+    private final EditText address;
+    private final Runnable showAddressKeyboard = this::showAddressKeyboard;
+    private boolean addressKeyboardRequested;
     private final ImageButton back;
     private final ImageButton forward;
     private final ImageButton reload;
     private final ImageButton zoomOut;
     private final ImageButton zoomIn;
-    private final Button star;
+    private final ImageButton star;
     private final ArrayList<PreviewCard> tabCards = new ArrayList<>();
     private String currentUrl = "";
     private List<TabPreview> tabPreviews = Collections.emptyList();
@@ -81,10 +87,9 @@ final class BrowserDeck extends FrameLayout {
     private Button findNext;
     private HorizontalScrollView bookmarkFolderStrip;
 
-    BrowserDeck(Context context, BrowserActivity browser, boolean secondary) {
+    BrowserDeck(Context context, BrowserActivity browser) {
         super(context);
         this.browser = browser;
-        this.secondary = secondary;
         setClipChildren(false);
         setBackground(new PearlWallpaper(context, false));
 
@@ -98,17 +103,24 @@ final class BrowserDeck extends FrameLayout {
         addView(menu, new LayoutParams(-1, -1));
 
         LinearLayout header = row();
-        TextView name = label("浏览控制", 21, INK);
+        View appIcon = new View(context);
+        appIcon.setBackgroundResource(R.drawable.ic_launcher);
+        header.addView(appIcon, new LinearLayout.LayoutParams(dp(context, 30), dp(context, 30)));
+        TextView name = label("FluffyBrowser", 21, INK);
         name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        header.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+        name.setSingleLine(true);
+        LinearLayout.LayoutParams nameParams = new LinearLayout.LayoutParams(0, -2, 1);
+        nameParams.leftMargin = dp(context, 8);
+        header.addView(name, nameParams);
         tabCount = label("", 12, MUTED);
         int chipInset = dp(context, 8);
         tabCount.setPadding(chipInset, dp(context, 3), chipInset, dp(context, 3));
         tabCount.setBackground(surface(0xb8ffffff, 0xaad7dce1, 12));
         header.addView(tabCount);
-        Button screenMode = key("单屏", "切换到单屏浏览", false, browser::toggleBrowsingMode);
+        ImageButton screenMode = iconKey(R.drawable.ic_single_screen, "切换到单屏浏览",
+                browser::toggleBrowsingMode);
         screenMode.setBackground(keyBackground(false, 18));
-        fixed(header, screenMode, 58, 44);
+        fixed(header, screenMode, 44, 44);
         Button settings = key("设置", null, false, browser::showSettings);
         settings.setBackground(keyBackground(false, 18));
         settings.setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_settings, 0, 0, 0);
@@ -125,21 +137,53 @@ final class BrowserDeck extends FrameLayout {
         int previewInset = dp(context, 4);
         tabs.setPadding(previewInset, previewInset, previewInset, previewInset);
         strip.addView(tabs, new FrameLayout.LayoutParams(-2, -1));
-        TextView galleryTitle = label("标签预览", 15, INK);
+        TextView galleryTitle = label("标签管理", 15, INK);
         galleryTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         tabRow.addView(galleryTitle, new LinearLayout.LayoutParams(0, -2, 1));
         fixed(tabRow, iconKey(R.drawable.ic_new_tab, "新建标签", browser::newTab), 42, 44);
         fixed(tabRow, iconKey(R.drawable.ic_close_tab, "关闭当前标签", browser::closeTab), 42, 44);
+        star = iconKey(R.drawable.ic_favorite, "收藏当前网页", browser::toggleBookmark);
+        fixed(tabRow, star, 42, 44);
         Button tools = key("工具", null, false, browser::showTools);
         tools.setBackground(keyBackground(false, 16));
         fixed(tabRow, tools, 55, 44);
-        address = key("输入网址或搜索词", null, false, this::editAddress);
+        address = new EditText(context);
+        address.setHint("输入网址或搜索词");
+        address.setContentDescription("地址栏");
+        address.setSingleLine(true);
+        address.setTextSize(15);
+        address.setTextColor(INK);
+        address.setHintTextColor(MUTED);
+        address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        address.setImeOptions(EditorInfo.IME_ACTION_GO | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        address.setSelectAllOnFocus(true);
         address.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
         address.setPadding(dp(context, 14), 0, dp(context, 12), 0);
         address.setBackground(keyBackground(false, 22));
         address.setElevation(dp(context, 2));
         address.setCompoundDrawablePadding(dp(context, 9));
         address.setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_address, 0, 0, 0);
+        address.setOnClickListener(view -> {
+            if (address.requestFocus()) {
+                addressKeyboardRequested = true;
+                post(showAddressKeyboard);
+            }
+        });
+        address.setOnFocusChangeListener((view, focused) -> {
+            if (!focused) {
+                cancelAddressKeyboardRequest();
+                address.setText(currentUrl);
+            }
+        });
+        address.setOnEditorActionListener((view, action, event) -> {
+            boolean enter = event != null && event.getAction() == KeyEvent.ACTION_UP
+                    && event.getKeyCode() == KeyEvent.KEYCODE_ENTER;
+            if (action != EditorInfo.IME_ACTION_GO && !enter) return false;
+            String input = address.getText().toString();
+            blurAddress();
+            browser.open(input);
+            return true;
+        });
         addSection(controls, address, 9);
         addSection(controls, tabRow, 9);
         LinearLayout.LayoutParams galleryParams = new LinearLayout.LayoutParams(-1, dp(context, 115), 1);
@@ -151,8 +195,7 @@ final class BrowserDeck extends FrameLayout {
         applyCapsule(shortcuts);
         int wrapContent = LinearLayout.LayoutParams.WRAP_CONTENT;
         weighted(shortcuts, labeledKey(R.drawable.ic_bookmarks, "书签", browser::showBookmarks), wrapContent);
-        star = labeledKey(R.drawable.ic_favorite, "收藏", browser::toggleBookmark);
-        weighted(shortcuts, star, wrapContent);
+        weighted(shortcuts, labeledKey(R.drawable.ic_download, "下载", browser::showDownloads), wrapContent);
         weighted(shortcuts, labeledKey(R.drawable.ic_history, "历史", browser::showHistory), wrapContent);
         weighted(shortcuts, labeledKey(R.drawable.ic_home, "主页", browser::goHome), wrapContent);
         controls.addView(shortcuts, new LinearLayout.LayoutParams(-1, -2));
@@ -177,18 +220,22 @@ final class BrowserDeck extends FrameLayout {
     void update(String url, List<TabPreview> previews, int selected,
                 boolean hasPage, boolean canForward, boolean bookmarked) {
         currentUrl = url;
-        address.setText(url.isEmpty() ? "输入网址或搜索词" : url);
-        address.setContentDescription(url.isEmpty() ? "输入网址或搜索词" : url + "，编辑地址");
+        if (!address.hasFocus() && !TextUtils.equals(url, address.getText().toString())) {
+            address.setText(url);
+        }
         enableIcon(back, hasPage);
         enableIcon(forward, canForward);
         enableIcon(reload, hasPage);
         enableIcon(zoomOut, hasPage);
         enableIcon(zoomIn, hasPage);
-        star.setEnabled(!url.isEmpty());
-        String favoriteLabel = bookmarked ? "已收藏" : "收藏";
-        if (!TextUtils.equals(star.getText(), favoriteLabel)) {
-            star.setText(favoriteLabel);
-            setLabelIcon(star, bookmarked ? R.drawable.ic_favorited : R.drawable.ic_favorite);
+        enableIcon(star, !url.isEmpty());
+        boolean favorited = bookmarked && !url.isEmpty();
+        if (star.isSelected() != favorited) {
+            star.setSelected(favorited);
+            star.setImageResource(favorited ? R.drawable.ic_favorited : R.drawable.ic_favorite);
+            String favoriteLabel = favorited ? "已收藏，点按取消收藏" : "收藏当前网页";
+            star.setContentDescription(favoriteLabel);
+            star.setTooltipText(favoriteLabel);
         }
         if (selected == activeIndex && previews.equals(tabPreviews)) return;
         boolean reveal = selected != activeIndex || previews.size() != tabPreviews.size();
@@ -283,39 +330,60 @@ final class BrowserDeck extends FrameLayout {
         }
     }
 
-    private void editAddress() {
-        if (!secondary) {
-            browser.showSystemInput(currentUrl);
-            return;
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN && address != null
+                && address.hasFocus() && !insideAddress(event)) {
+            blurAddress();
         }
-        LinearLayout editor = panelColumn("输入网址或搜索词", this::showControls);
-        LinearLayout form = panelCard();
-        EditText input = editorField(form, "网址或搜索词", currentUrl,
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        input.setImeOptions(EditorInfo.IME_ACTION_GO | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        input.setSelectAllOnFocus(true);
-        Runnable submit = () -> {
-            if (input.getText().toString().trim().isEmpty()) {
-                input.setError("请输入网址或搜索词");
+        return super.dispatchTouchEvent(event);
+    }
+
+    private boolean insideAddress(MotionEvent event) {
+        Rect bounds = new Rect();
+        offsetDescendantRectToMyCoords(address, bounds);
+        return bounds.contains((int) event.getX(), (int) event.getY());
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasWindowFocus) {
+        super.onWindowFocusChanged(hasWindowFocus);
+        if (hasWindowFocus && addressKeyboardRequested) post(showAddressKeyboard);
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        cancelAddressKeyboardRequest();
+        super.onDetachedFromWindow();
+    }
+
+    boolean blurAddress() {
+        cancelAddressKeyboardRequest();
+        if (!address.hasFocus()) return false;
+        getContext().getSystemService(InputMethodManager.class)
+                .hideSoftInputFromWindow(address.getWindowToken(), 0);
+        address.clearFocus();
+        return true;
+    }
+
+    private void showAddressKeyboard() {
+        if (!addressKeyboardRequested || !hasWindowFocus()) return;
+        addressKeyboardRequested = false;
+        if (!address.isShown() || !address.hasFocus()) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowInsetsController controller = address.getWindowInsetsController();
+            if (controller != null) {
+                controller.show(WindowInsets.Type.ime());
                 return;
             }
-            browser.open(input.getText().toString());
-        };
-        input.setOnEditorActionListener((view, action, event) -> {
-            if (action != EditorInfo.IME_ACTION_GO) return false;
-            submit.run();
-            return true;
-        });
-        addSection(editor, form, 9);
-        addSection(editor, key("前往", null, true, submit), 9);
-        showPanel(editor, this::showControls);
-        input.requestFocus();
-        input.post(() -> {
-            if (input.isAttachedToWindow() && input.hasFocus()) {
-                getContext().getSystemService(InputMethodManager.class)
-                        .showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
-            }
-        });
+        }
+        getContext().getSystemService(InputMethodManager.class)
+                .showSoftInput(address, InputMethodManager.SHOW_IMPLICIT);
+    }
+
+    private void cancelAddressKeyboardRequest() {
+        addressKeyboardRequested = false;
+        removeCallbacks(showAddressKeyboard);
     }
 
     void showBookmarks(List<BookmarkLibrary.Entry> entries, List<String> folders, String activeFolder,
@@ -358,7 +426,7 @@ final class BrowserDeck extends FrameLayout {
         addSection(list, label(entries.size() + " 个书签", 13, MUTED), 9);
         if (entries.isEmpty()) {
             String empty = !query.isEmpty() ? "没有匹配的书签"
-                    : activeFolder == null ? "打开网页后，点「收藏」添加书签。" : "这个文件夹里还没有书签。";
+                    : activeFolder == null ? "打开网页后，点标签管理旁的星形图标添加书签。" : "这个文件夹里还没有书签。";
             addSection(list, label(empty, 14, MUTED), 8);
         }
         for (BookmarkLibrary.Entry entry : entries) {
@@ -476,20 +544,20 @@ final class BrowserDeck extends FrameLayout {
                       boolean loadImages, boolean hasPage, boolean singleScreen,
                       String moveLabel, boolean systemBrowser) {
         LinearLayout settings = panelColumn("设置", this::leavePanel);
-        LinearLayout screens = panelCard();
-        screens.addView(settingSwitch("单屏浏览", singleScreen, browser::setSingleScreen));
+
+        LinearLayout browsing = panelCard();
+        browsing.addView(cardTitle("浏览与屏幕"));
+        browsing.addView(settingSwitch("单屏浏览", singleScreen, browser::setSingleScreen));
         if (singleScreen && moveLabel != null) {
-            addSection(screens, panelLink(moveLabel, browser::moveSingleScreen), 6);
+            addSection(browsing, panelLink(moveLabel, browser::moveSingleScreen), 6);
         }
-        addSection(settings, screens, 9);
-        Button defaultBrowser = panelLink(systemBrowser ? "默认浏览器 · 已启用" : "设为系统默认浏览器",
-                browser::requestSystemBrowser);
-        addSection(settings, defaultBrowser, 8);
-        addSection(settings, panelLink("设置主页", browser::editHomePage), 8);
+        addDivider(browsing, 4);
+        browsing.addView(settingSwitch("请求桌面版网页", desktopSites, browser::setDesktopSites));
+        addDivider(browsing, 4);
+        browsing.addView(settingSwitch("加载网页图片", loadImages, browser::setLoadImages));
+
         LinearLayout search = panelCard();
-        TextView searchTitle = label("搜索引擎", 14, INK);
-        searchTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        search.addView(searchTitle);
+        search.addView(cardTitle("搜索引擎"));
         LinearLayout firstEngines = row();
         LinearLayout secondEngines = row();
         ArrayList<Button> options = new ArrayList<>();
@@ -506,20 +574,67 @@ final class BrowserDeck extends FrameLayout {
         }
         addSection(search, firstEngines, 6);
         addSection(search, secondEngines, 5);
-        addSection(settings, search, 9);
 
-        LinearLayout display = panelCard();
-        display.addView(settingSwitch("请求桌面版网页", desktopSites, browser::setDesktopSites));
-        View divider = new View(getContext());
-        divider.setBackgroundColor(0xffe5e9ed);
-        display.addView(divider, new LinearLayout.LayoutParams(-1, dp(getContext(), 1)));
-        display.addView(settingSwitch("加载网页图片", loadImages, browser::setLoadImages));
-        addSection(settings, display, 8);
-
+        Button defaultBrowser = panelLink(systemBrowser ? "默认浏览器 · 已启用" : "设为系统默认浏览器",
+                browser::requestSystemBrowser);
+        Button homePage = panelLink("设置主页", browser::editHomePage);
         Button info = panelLink("页面信息", browser::showPageInfo);
         info.setEnabled(hasPage);
-        addSection(settings, info, 8);
+
+        if (widePanel()) {
+            LinearLayout columns = new LinearLayout(getContext());
+            columns.setOrientation(LinearLayout.HORIZONTAL);
+            columns.setBaselineAligned(false);
+            columns.setClipChildren(false);
+            columns.setClipToPadding(false);
+            LinearLayout left = new LinearLayout(getContext());
+            left.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout right = new LinearLayout(getContext());
+            right.setOrientation(LinearLayout.VERTICAL);
+            addSection(left, browsing, 0);
+            addSection(left, info, 9);
+            addSection(right, search, 0);
+            addSection(right, defaultBrowser, 9);
+            addSection(right, homePage, 8);
+            LinearLayout.LayoutParams leftParams = new LinearLayout.LayoutParams(0, -2, 1);
+            leftParams.rightMargin = dp(getContext(), 6);
+            columns.addView(left, leftParams);
+            LinearLayout.LayoutParams rightParams = new LinearLayout.LayoutParams(0, -2, 1);
+            rightParams.leftMargin = dp(getContext(), 6);
+            columns.addView(right, rightParams);
+            LinearLayout.LayoutParams columnsParams = new LinearLayout.LayoutParams(-1, -2);
+            columnsParams.topMargin = dp(getContext(), 9);
+            settings.addView(columns, columnsParams);
+        } else {
+            addSection(settings, browsing, 9);
+            addSection(settings, search, 9);
+            addSection(settings, defaultBrowser, 8);
+            addSection(settings, homePage, 8);
+            addSection(settings, info, 8);
+        }
         showPanel(settings);
+    }
+
+    private TextView cardTitle(String text) {
+        TextView title = label(text, 14, INK);
+        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        int inset = dp(getContext(), 4);
+        title.setPadding(inset, 0, inset, dp(getContext(), 2));
+        return title;
+    }
+
+    private void addDivider(LinearLayout parent, int gap) {
+        View divider = new View(getContext());
+        divider.setBackgroundColor(0xffe5e9ed);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, dp(getContext(), 1));
+        params.topMargin = dp(getContext(), gap);
+        params.bottomMargin = dp(getContext(), gap);
+        parent.addView(divider, params);
+    }
+
+    private boolean widePanel() {
+        int width = getWidth() > 0 ? getWidth() : getResources().getDisplayMetrics().widthPixels;
+        return width >= dp(getContext(), 700);
     }
 
     private void styleEngine(Button option, boolean selected) {
@@ -586,7 +701,6 @@ final class BrowserDeck extends FrameLayout {
         Button share = panelLink("分享当前网址", browser::sharePage);
         share.setEnabled(hasPage);
         addSection(tools, share, 7);
-        addSection(tools, panelLink("下载管理", browser::showDownloads), 7);
         showPanel(tools);
     }
 
@@ -825,6 +939,7 @@ final class BrowserDeck extends FrameLayout {
     }
 
     private void showPanel(LinearLayout content, Runnable backAction, boolean animate) {
+        blurAddress();
         removePanel();
         getChildAt(0).animate().cancel();
         getChildAt(0).setVisibility(GONE);
@@ -843,6 +958,7 @@ final class BrowserDeck extends FrameLayout {
     }
 
     void showControls() {
+        blurAddress();
         boolean wasCovered = panel != null;
         removePanel();
         View menu = getChildAt(0);
@@ -1203,7 +1319,7 @@ final class BrowserDeck extends FrameLayout {
     }
 
     private void addSection(LinearLayout parent, View child, int gap) {
-        int height = child instanceof Button ? dp(getContext(), 45) : -2;
+        int height = child instanceof Button || child instanceof EditText ? dp(getContext(), 45) : -2;
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, height);
         params.topMargin = dp(getContext(), gap);
         parent.addView(child, params);

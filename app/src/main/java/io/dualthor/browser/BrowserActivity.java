@@ -19,7 +19,14 @@ import android.content.pm.ResolveInfo;
 import android.content.SharedPreferences;
 import android.hardware.display.DisplayManager;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PixelFormat;
 import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
@@ -29,12 +36,17 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.util.DisplayMetrics;
+import android.view.ContextThemeWrapper;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.PixelCopy;
 import android.view.View;
+import android.view.ViewConfiguration;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
@@ -58,6 +70,8 @@ import java.util.regex.Pattern;
 
 public final class BrowserActivity extends Activity implements DisplayManager.DisplayListener {
     private static final int MAX_TABS = 6;
+    private static final int REQUEST_DEFAULT_BROWSER = 91;
+    private static final int REQUEST_OVERLAY = 92;
     private static final Pattern CHROMIUM_VERSION = Pattern.compile("Chrome/([0-9]+)");
 
     private final ArrayList<Tab> tabs = new ArrayList<>();
@@ -87,6 +101,34 @@ public final class BrowserActivity extends Activity implements DisplayManager.Di
     private View appLinkPrompt;
     private Tab findTab;
     private String findQuery = "";
+    private ViewGroup activityContent;
+    private boolean floating;
+    private int browserDisplayId = Display.DEFAULT_DISPLAY;
+    private boolean webPaused;
+    private boolean displayListenerRegistered;
+    private FloatingShell floatingShell;
+    private FrameLayout floatingCard;
+    private WindowManager floatingWindowManager;
+    private WindowManager.LayoutParams floatingParams;
+    private Context floatingWindowContext;
+    private Display floatingDisplay;
+    private int floatingDisplayWidth;
+    private int floatingDisplayHeight;
+    private float floatingDensity;
+    private int floatingWidthDp;
+    private int floatingHeightDp;
+    private boolean collapsedToBall;
+    private boolean collapsedFromFloating;
+    private boolean pendingCollapse;
+    private boolean restoreFloatingPosition;
+    private int savedFloatingX = -1;
+    private int savedFloatingY = -1;
+    private View floatingBall;
+    private WindowManager floatingBallManager;
+    private WindowManager.LayoutParams floatingBallParams;
+    private Display floatingBallDisplay;
+    private int floatingBallDisplayWidth;
+    private int floatingBallDisplayHeight;
 
     private final Runnable hideProgress = () -> progress.setVisibility(View.INVISIBLE);
     private final Runnable capturePreview = this::captureTabPreview;
@@ -158,12 +200,14 @@ public final class BrowserActivity extends Activity implements DisplayManager.Di
         top.addView(progress, new LinearLayout.LayoutParams(-1, BrowserDeck.dp(this, 3)));
         top.addView(page, new LinearLayout.LayoutParams(-1, 0, 1));
         root.addView(top, new LinearLayout.LayoutParams(0, -1, 1));
-        inlineDeck = new BrowserDeck(this, this, false);
+        inlineDeck = new BrowserDeck(this, this);
         root.addView(inlineDeck, new LinearLayout.LayoutParams(0, -1, 0.88f));
         deck = inlineDeck;
         screen = new FrameLayout(this);
         screen.addView(root, new FrameLayout.LayoutParams(-1, -1));
         setContentView(screen);
+        activityContent = findViewById(android.R.id.content);
+        browserDisplayId = getWindowManager().getDefaultDisplay().getDisplayId();
         applyInlineMode();
         applyImmersive(getWindow());
 
@@ -338,26 +382,64 @@ public final class BrowserActivity extends Activity implements DisplayManager.Di
     @Override
     protected void onStart() {
         super.onStart();
+        if (collapsedToBall) {
+            dismissBallOverlay();
+            collapsedToBall = false;
+            collapsedFromFloating = false;
+        }
+        if (floating) exitFloatingMode(false);
         started = true;
-        displays.registerDisplayListener(this, handler);
+        if (!displayListenerRegistered) {
+            displays.registerDisplayListener(this, handler);
+            displayListenerRegistered = true;
+        }
         updateDisplays();
-        for (Tab tab : tabs) tab.web.onResume();
+        if (webPaused) {
+            for (Tab tab : tabs) tab.web.onResume();
+            webPaused = false;
+        }
         queueTabPreview();
     }
 
     @Override
     protected void onStop() {
+        if (floating) {
+            super.onStop();
+            return;
+        }
         handler.removeCallbacks(capturePreview);
         if (findTab != null) deck.showControls();
         started = false;
-        displays.unregisterDisplayListener(this);
+        if (displayListenerRegistered) {
+            displays.unregisterDisplayListener(this);
+            displayListenerRegistered = false;
+        }
         dismissPresentation();
         for (Tab tab : tabs) tab.web.onPause();
+        webPaused = true;
         super.onStop();
     }
 
     @Override
     protected void onDestroy() {
+        floating = false;
+        collapsedToBall = false;
+        collapsedFromFloating = false;
+        restoreFloatingPosition = false;
+        dismissBallOverlay();
+        if (floatingWindowManager != null && floatingShell != null) {
+            try {
+                floatingWindowManager.removeViewImmediate(floatingShell);
+            } catch (RuntimeException ignored) {
+                // The overlay window can already be gone with the activity window.
+            }
+        }
+        floatingWindowManager = null;
+        floatingParams = null;
+        floatingWindowContext = null;
+        floatingDisplay = null;
+        floatingShell = null;
+        floatingCard = null;
         dismissAppLinkPrompt();
         handler.removeCallbacks(capturePreview);
         handler.removeCallbacks(hideProgress);
@@ -395,7 +477,7 @@ public final class BrowserActivity extends Activity implements DisplayManager.Di
         }
         Display target = null;
         for (Display display : displays.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)) {
-            if (display.getDisplayId() != getWindowManager().getDefaultDisplay().getDisplayId()
+            if (display.getDisplayId() != browserDisplayId()
                     && display.getState() != Display.STATE_OFF) {
                 target = display;
                 break;
@@ -498,7 +580,7 @@ public final class BrowserActivity extends Activity implements DisplayManager.Di
         @Override
         protected void onCreate(Bundle state) {
             super.onCreate(state);
-            controls = new BrowserDeck(getContext(), BrowserActivity.this, true);
+            controls = new BrowserDeck(getContext(), BrowserActivity.this);
             setContentView(controls);
             Window window = getWindow();
             window.setLayout(-1, -1);
@@ -647,10 +729,11 @@ public final class BrowserActivity extends Activity implements DisplayManager.Di
 
     private void queueTabPreview() {
         handler.removeCallbacks(capturePreview);
-        if (started) handler.postDelayed(capturePreview, 240);
+        if (started && !floating) handler.postDelayed(capturePreview, 240);
     }
 
     private void captureTabPreview() {
+        if (floating) return;
         Tab tab = currentTab();
         if (!started || singleControlsOpen || tab == null || tab.home || tab.progress < 100
                 || tab.web.getParent() != page || !page.isShown()) return;
@@ -777,6 +860,7 @@ public final class BrowserActivity extends Activity implements DisplayManager.Di
 
     private boolean changeBrowsingMode(boolean enabled) {
         if (enabled == data.singleScreen()) return false;
+        if (floating) exitFloatingMode(true);
         deck.showControls();
         singleControlsOpen = false;
         data.setSingleScreen(enabled);
@@ -804,7 +888,8 @@ public final class BrowserActivity extends Activity implements DisplayManager.Di
     }
 
     private int browserDisplayId() {
-        return getWindowManager().getDefaultDisplay().getDisplayId();
+        if (floating && floatingDisplay != null) return floatingDisplay.getDisplayId();
+        return browserDisplayId;
     }
 
     private Display otherBrowserDisplay() {
@@ -832,7 +917,753 @@ public final class BrowserActivity extends Activity implements DisplayManager.Di
             Toast.makeText(this, "另一块屏幕当前不可用", Toast.LENGTH_SHORT).show();
             return;
         }
+        if (floating) {
+            moveFloatingTo(target);
+            return;
+        }
         moveBrowserTo(target);
+    }
+
+    void toggleFloating() {
+        if (!data.singleScreen()) return;
+        if (floating) {
+            exitFloatingMode(true);
+            return;
+        }
+        pendingCollapse = false;
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "请允许显示在其他应用上层，以开启悬浮模式", Toast.LENGTH_SHORT).show();
+            try {
+                startActivityForResult(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + getPackageName())), REQUEST_OVERLAY);
+            } catch (ActivityNotFoundException unavailable) {
+                Toast.makeText(this, "无法打开悬浮权限设置", Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
+        enterFloatingMode();
+    }
+
+    void collapseToBall() {
+        if (!data.singleScreen() || collapsedToBall) return;
+        if (!Settings.canDrawOverlays(this)) {
+            pendingCollapse = true;
+            Toast.makeText(this, "请允许显示在其他应用上层，以使用悬浮球", Toast.LENGTH_SHORT).show();
+            try {
+                startActivityForResult(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + getPackageName())), REQUEST_OVERLAY);
+            } catch (ActivityNotFoundException unavailable) {
+                pendingCollapse = false;
+                Toast.makeText(this, "无法打开悬浮权限设置", Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
+        collapseToBallNow();
+    }
+
+    private void collapseToBallNow() {
+        if (collapsedToBall || !data.singleScreen()) return;
+        singleBar.blurAddress();
+        deck.blurAddress();
+        boolean fromFloating = floating;
+        Display target;
+        int centerX = -1;
+        int centerY = -1;
+        if (fromFloating) {
+            if (floatingDisplay == null || floatingParams == null
+                    || floatingWindowManager == null || floatingShell == null) {
+                exitFloatingMode(true);
+                return;
+            }
+            target = floatingDisplay;
+            centerX = floatingParams.x + floatingParams.width / 2;
+            centerY = floatingParams.y + floatingParams.height / 2;
+        } else {
+            target = displays.getDisplay(browserDisplayId);
+            if (target == null) target = getWindowManager().getDefaultDisplay();
+        }
+        if (!showBallOn(target, centerX, centerY)) return;
+        if (fromFloating) {
+            savedFloatingX = floatingParams.x;
+            savedFloatingY = floatingParams.y;
+            try {
+                floatingWindowManager.removeViewImmediate(floatingShell);
+            } catch (RuntimeException ignored) {
+                // The overlay window can already be detached by the system.
+            }
+            floatingWindowManager = null;
+            floatingParams = null;
+            floatingWindowContext = null;
+        } else {
+            if (singleControlsOpen) {
+                inlineDeck.showControls();
+                singleControlsOpen = false;
+                applyInlineMode();
+            }
+            handler.removeCallbacks(capturePreview);
+            refreshControls();
+            moveTaskToBack(true);
+        }
+        collapsedToBall = true;
+        collapsedFromFloating = fromFloating;
+    }
+
+    private boolean showBallOn(Display display, int centerX, int centerY) {
+        if (display == null) return false;
+        Context windowContext = displayWindowContext(display);
+        if (windowContext == null) return false;
+        WindowManager wm = windowContext.getSystemService(WindowManager.class);
+        if (wm == null) return false;
+        DisplayMetrics metrics = new DisplayMetrics();
+        display.getRealMetrics(metrics);
+        if (metrics.density <= 0) return false;
+        floatingBallDisplayWidth = metrics.widthPixels;
+        floatingBallDisplayHeight = metrics.heightPixels;
+        BallView ball = new BallView(this);
+        WindowManager.LayoutParams params = new WindowManager.LayoutParams();
+        params.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
+        params.format = PixelFormat.TRANSLUCENT;
+        params.flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
+        params.gravity = Gravity.TOP | Gravity.START;
+        int size = BrowserDeck.dp(this, FLOATING_BALL_DIAMETER_DP + FLOATING_SHADOW_DP * 2);
+        params.width = size;
+        params.height = size;
+        int maxX = Math.max(0, floatingBallDisplayWidth - size);
+        int maxY = Math.max(0, floatingBallDisplayHeight - size);
+        int displayId = display.getDisplayId();
+        SharedPreferences prefs = getSharedPreferences("browser", MODE_PRIVATE);
+        int lastX = prefs.getInt("floating_ball_x_" + displayId, -1);
+        int lastY = prefs.getInt("floating_ball_y_" + displayId, -1);
+        if (lastX >= 0 && lastY >= 0) {
+            params.x = Math.max(0, Math.min(maxX, lastX));
+            params.y = Math.max(0, Math.min(maxY, lastY));
+        } else if (centerX < 0 || centerY < 0) {
+            params.x = maxX / 2;
+            params.y = maxY / 2;
+        } else {
+            params.x = Math.max(0, Math.min(maxX, centerX - size / 2));
+            params.y = Math.max(0, Math.min(maxY, centerY - size / 2));
+        }
+        try {
+            wm.addView(ball, params);
+        } catch (RuntimeException unavailable) {
+            Toast.makeText(this, "无法显示悬浮球", Toast.LENGTH_SHORT).show();
+            return false;
+        }
+        saveBallPosition(displayId, params.x, params.y);
+        floatingBall = ball;
+        floatingBallManager = wm;
+        floatingBallParams = params;
+        floatingBallDisplay = display;
+        return true;
+    }
+
+    private void saveBallPosition(int displayId, int x, int y) {
+        getSharedPreferences("browser", MODE_PRIVATE).edit()
+                .putInt("floating_ball_x_" + displayId, x)
+                .putInt("floating_ball_y_" + displayId, y)
+                .apply();
+    }
+
+    private void dismissBallOverlay() {
+        if (floatingBallManager != null && floatingBall != null) {
+            try {
+                floatingBallManager.removeViewImmediate(floatingBall);
+            } catch (RuntimeException ignored) {
+                // The overlay window can already be detached by the system.
+            }
+        }
+        floatingBall = null;
+        floatingBallManager = null;
+        floatingBallParams = null;
+        floatingBallDisplay = null;
+    }
+
+    private void restoreFromBall() {
+        if (!collapsedToBall) return;
+        boolean fromFloating = collapsedFromFloating;
+        Display ballDisplay = floatingBallDisplay;
+        dismissBallOverlay();
+        collapsedToBall = false;
+        collapsedFromFloating = false;
+        if (fromFloating) {
+            Display target = ballDisplay;
+            if (target == null) target = displays.getDisplay(browserDisplayId);
+            if (target == null) target = getWindowManager().getDefaultDisplay();
+            restoreFloatingPosition = true;
+            if (!showFloatingOn(target)) {
+                restoreFloatingPosition = false;
+                exitFloatingMode(true);
+                return;
+            }
+            refreshControls();
+            return;
+        }
+        int targetDisplayId = ballDisplay != null ? ballDisplay.getDisplayId() : browserDisplayId;
+        Intent resume = new Intent(this, BrowserActivity.class);
+        resume.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            if (targetDisplayId != browserDisplayId) {
+                ActivityOptions options = ActivityOptions.makeBasic().setLaunchDisplayId(targetDisplayId);
+                startActivity(resume, options.toBundle());
+                browserDisplayId = targetDisplayId;
+            } else {
+                startActivity(resume);
+            }
+        } catch (RuntimeException unavailable) {
+            // The task is already coming back to the foreground.
+        }
+    }
+
+    void closeBrowserWindow() {
+        if (collapsedToBall) {
+            dismissBallOverlay();
+            collapsedToBall = false;
+            collapsedFromFloating = false;
+        }
+        if (floating) exitFloatingMode(false);
+        finish();
+    }
+
+    private void enterFloatingMode() {
+        if (floating || !data.singleScreen()) return;
+        singleBar.blurAddress();
+        deck.blurAddress();
+        if (singleControlsOpen) {
+            inlineDeck.showControls();
+            singleControlsOpen = false;
+            applyInlineMode();
+        }
+        if (floatingShell == null) buildFloatingShell();
+        Display initial = displays.getDisplay(browserDisplayId);
+        if (initial == null) initial = getWindowManager().getDefaultDisplay();
+        if (!showFloatingOn(initial)) {
+            restoreScreenToActivity();
+            dropFloatingShell();
+            return;
+        }
+        floating = true;
+        singleBar.setFloating(true);
+        handler.removeCallbacks(capturePreview);
+        refreshControls();
+        moveTaskToBack(true);
+    }
+
+    private void exitFloatingMode(boolean bringToFront) {
+        if (collapsedToBall) {
+            dismissBallOverlay();
+            collapsedToBall = false;
+            collapsedFromFloating = false;
+        }
+        if (!floating) return;
+        int exitDisplayId = floatingDisplay != null ? floatingDisplay.getDisplayId() : browserDisplayId;
+        floating = false;
+        singleBar.blurAddress();
+        deck.blurAddress();
+        if (floatingWindowManager != null && floatingShell != null) {
+            try {
+                floatingWindowManager.removeViewImmediate(floatingShell);
+            } catch (RuntimeException ignored) {
+                // The overlay window can already be detached by the system.
+            }
+        }
+        restoreScreenToActivity();
+        dropFloatingShell();
+        floatingWindowManager = null;
+        floatingParams = null;
+        floatingWindowContext = null;
+        floatingDisplay = null;
+        singleBar.setFloating(false);
+        if (singleControlsOpen) {
+            inlineDeck.showControls();
+            singleControlsOpen = false;
+        }
+        applyInlineMode();
+        refreshControls();
+        if (bringToFront) {
+            Intent resume = new Intent(this, BrowserActivity.class);
+            resume.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            try {
+                if (exitDisplayId != browserDisplayId) {
+                    ActivityOptions options = ActivityOptions.makeBasic().setLaunchDisplayId(exitDisplayId);
+                    startActivity(resume, options.toBundle());
+                    browserDisplayId = exitDisplayId;
+                } else {
+                    startActivity(resume);
+                }
+            } catch (RuntimeException unavailable) {
+                // The task is already coming back to the foreground.
+            }
+        }
+    }
+
+    private static final int FLOATING_SHADOW_DP = 10;
+    private static final int FLOATING_HANDLE_ZONE_DP = 22;
+    private static final int FLOATING_CORNER_RADIUS_DP = 20;
+    private static final int FLOATING_GRIP_INSET_DP = 4;
+    private static final float FLOATING_GRIP_STROKE_DP = 6f;
+    private static final int FLOATING_BALL_DIAMETER_DP = 52;
+
+    private int floatingShadow() {
+        return BrowserDeck.dp(this, FLOATING_SHADOW_DP);
+    }
+
+    private int floatingTopZone() {
+        return BrowserDeck.dp(this, FLOATING_HANDLE_ZONE_DP);
+    }
+
+    private int floatingGripInset() {
+        return BrowserDeck.dp(this, FLOATING_GRIP_INSET_DP);
+    }
+
+    private void buildFloatingShell() {
+        activityContent.removeView(screen);
+        floatingShell = new FloatingShell(this);
+        int shadow = floatingShadow();
+        int topZone = floatingTopZone();
+        int inset = floatingGripInset();
+        FloatingShadow shadowView = new FloatingShadow(this);
+        floatingShell.addView(shadowView, new FrameLayout.LayoutParams(-1, -1));
+        floatingCard = new FrameLayout(this);
+        GradientDrawable cardFace = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xfffcfdfe, 0xffedf2f6});
+        cardFace.setCornerRadius(BrowserDeck.dp(this, FLOATING_CORNER_RADIUS_DP));
+        floatingCard.setBackground(cardFace);
+        floatingCard.setClipToOutline(true);
+        GradientDrawable cardEdge = new GradientDrawable();
+        cardEdge.setColor(0x00000000);
+        cardEdge.setCornerRadius(BrowserDeck.dp(this, FLOATING_CORNER_RADIUS_DP));
+        cardEdge.setStroke(Math.max(2, Math.round(1.5f * getResources().getDisplayMetrics().density)),
+                0xff9aa7b5);
+        floatingCard.setForeground(cardEdge);
+        FrameLayout.LayoutParams cardParams = new FrameLayout.LayoutParams(-1, -1);
+        cardParams.setMarginStart(shadow);
+        cardParams.setMarginEnd(shadow);
+        cardParams.topMargin = shadow + topZone;
+        cardParams.bottomMargin = shadow;
+        floatingShell.addView(floatingCard, cardParams);
+        floatingCard.addView(screen, new FrameLayout.LayoutParams(-1, -1));
+
+        CornerGrip grip = new CornerGrip(this);
+        FrameLayout.LayoutParams gripParams = new FrameLayout.LayoutParams(
+                BrowserDeck.dp(this, 58), BrowserDeck.dp(this, 58), Gravity.BOTTOM | Gravity.END);
+        gripParams.setMarginEnd(shadow - inset);
+        gripParams.bottomMargin = shadow - inset;
+        floatingShell.addView(grip, gripParams);
+
+        MoveHandle handle = new MoveHandle(this);
+        FrameLayout.LayoutParams handleParams = new FrameLayout.LayoutParams(
+                BrowserDeck.dp(this, 72), topZone, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        handleParams.topMargin = shadow;
+        floatingShell.addView(handle, handleParams);
+    }
+
+    private boolean showFloatingOn(Display display) {
+        if (display == null || floatingShell == null) return false;
+        Context windowContext = displayWindowContext(display);
+        if (windowContext == null) return false;
+        WindowManager wm = windowContext.getSystemService(WindowManager.class);
+        if (wm == null) return false;
+        DisplayMetrics metrics = new DisplayMetrics();
+        display.getRealMetrics(metrics);
+        if (metrics.density <= 0) return false;
+        floatingDisplayWidth = metrics.widthPixels;
+        floatingDisplayHeight = metrics.heightPixels;
+        floatingDensity = metrics.density;
+        int shadow = floatingShadow();
+        int topZone = floatingTopZone();
+        int chromeW = shadow * 2;
+        int chromeH = shadow * 2 + topZone;
+        int maxWdp = Math.max(1, (int) Math.floor((floatingDisplayWidth - chromeW) / metrics.density));
+        int maxHdp = Math.max(1, (int) Math.floor((floatingDisplayHeight - chromeH) / metrics.density));
+        int minWdp = Math.min(500, maxWdp);
+        int minHdp = Math.min(240, maxHdp);
+        if (floatingWidthDp == 0 || floatingHeightDp == 0) {
+            floatingWidthDp = Math.max(minWdp, Math.min(maxWdp,
+                    Math.max(540, Math.round(maxWdp * 0.72f))));
+            floatingHeightDp = Math.max(minHdp, Math.min(maxHdp,
+                    Math.max(280, Math.round(maxHdp * 0.68f))));
+        }
+        floatingWidthDp = Math.max(minWdp, Math.min(floatingWidthDp, maxWdp));
+        floatingHeightDp = Math.max(minHdp, Math.min(floatingHeightDp, maxHdp));
+        WindowManager.LayoutParams params = new WindowManager.LayoutParams();
+        params.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
+        params.format = PixelFormat.TRANSLUCENT;
+        params.flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
+        params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN;
+        params.gravity = Gravity.TOP | Gravity.START;
+        params.width = BrowserDeck.dp(this, floatingWidthDp) + chromeW;
+        params.height = BrowserDeck.dp(this, floatingHeightDp) + chromeH;
+        if (restoreFloatingPosition) {
+            restoreFloatingPosition = false;
+            int maxX = Math.max(0, floatingDisplayWidth - params.width);
+            int maxY = Math.max(0, floatingDisplayHeight - params.height);
+            params.x = savedFloatingX < 0 ? maxX / 2 : Math.max(0, Math.min(maxX, savedFloatingX));
+            params.y = savedFloatingY < 0 ? maxY / 2 : Math.max(0, Math.min(maxY, savedFloatingY));
+            savedFloatingX = -1;
+            savedFloatingY = -1;
+        } else {
+            params.x = Math.max(0, (floatingDisplayWidth - params.width) / 2);
+            params.y = Math.max(0, (floatingDisplayHeight - params.height) / 2);
+        }
+        try {
+            wm.addView(floatingShell, params);
+        } catch (RuntimeException unavailable) {
+            Toast.makeText(this, "无法开启悬浮模式", Toast.LENGTH_SHORT).show();
+            return false;
+        }
+        floatingWindowContext = windowContext;
+        floatingWindowManager = wm;
+        floatingParams = params;
+        floatingDisplay = display;
+        return true;
+    }
+
+    private Context displayWindowContext(Display display) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return createWindowContext(display, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null);
+        }
+        return createDisplayContext(display);
+    }
+
+    private void restoreScreenToActivity() {
+        if (floatingCard != null && screen.getParent() == floatingCard) floatingCard.removeView(screen);
+        if (activityContent != null && screen.getParent() != activityContent) {
+            if (screen.getParent() instanceof ViewGroup parent) parent.removeView(screen);
+            activityContent.addView(screen, new FrameLayout.LayoutParams(-1, -1));
+        }
+    }
+
+    private void dropFloatingShell() {
+        floatingShell = null;
+        floatingCard = null;
+    }
+
+    private void moveFloatingTo(Display target) {
+        if (!floating || target == null) return;
+        if (floatingDisplay != null && floatingDisplay.getDisplayId() == target.getDisplayId()) return;
+        singleBar.blurAddress();
+        deck.blurAddress();
+        if (floatingWindowManager != null && floatingShell != null) {
+            try {
+                floatingWindowManager.removeViewImmediate(floatingShell);
+            } catch (RuntimeException ignored) {
+                return;
+            }
+        }
+        Display previous = floatingDisplay;
+        floatingWindowManager = null;
+        floatingParams = null;
+        floatingWindowContext = null;
+        floatingDisplay = null;
+        if (!showFloatingOn(target) && previous != null) {
+            showFloatingOn(previous);
+        }
+        refreshControls();
+    }
+
+    private final class FloatingShadow extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        FloatingShadow(Context context) {
+            super(context);
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float density = getResources().getDisplayMetrics().density;
+            float shadow = floatingShadow();
+            float top = shadow + floatingTopZone();
+            float radius = BrowserDeck.dp(getContext(), FLOATING_CORNER_RADIUS_DP);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0xff202830);
+            paint.setShadowLayer(10 * density, 0, 2 * density, 0x5e000000);
+            canvas.drawRoundRect(shadow, top, getWidth() - shadow, getHeight() - shadow,
+                    radius, radius, paint);
+            paint.clearShadowLayer();
+        }
+    }
+
+    private final class FloatingShell extends FrameLayout {
+        FloatingShell(Context context) {
+            super(context);
+        }
+
+        @Override
+        public boolean dispatchKeyEvent(KeyEvent event) {
+            if (handleGamepad(event)) return true;
+            if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) backAction();
+                return true;
+            }
+            return super.dispatchKeyEvent(event);
+        }
+    }
+
+    private final class BallView extends View {
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint edgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Drawable icon;
+        private float downX;
+        private float downY;
+        private int startX;
+        private int startY;
+        private boolean dragging;
+
+        BallView(Context context) {
+            super(context);
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null);
+            setContentDescription("悬浮球，点按恢复窗口");
+            icon = context.getDrawable(R.drawable.ic_launcher);
+            edgePaint.setStyle(Paint.Style.STROKE);
+            edgePaint.setStrokeWidth(1.5f * getResources().getDisplayMetrics().density);
+            edgePaint.setColor(0xff9aa7b5);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float density = getResources().getDisplayMetrics().density;
+            float cx = getWidth() / 2f;
+            float cy = getHeight() / 2f;
+            float radius = BrowserDeck.dp(getContext(), FLOATING_BALL_DIAMETER_DP) / 2f;
+            shadowPaint.setStyle(Paint.Style.FILL);
+            shadowPaint.setColor(0xff202830);
+            shadowPaint.setShadowLayer(10 * density, 0, 2 * density, 0x66000000);
+            canvas.drawCircle(cx, cy, radius, shadowPaint);
+            shadowPaint.clearShadowLayer();
+            fillPaint.setShader(new LinearGradient(0, cy - radius, 0, cy + radius,
+                    0xfffcfdfe, 0xffe7eef4, android.graphics.Shader.TileMode.CLAMP));
+            canvas.drawCircle(cx, cy, radius, fillPaint);
+            fillPaint.setShader(null);
+            canvas.drawCircle(cx, cy, radius, edgePaint);
+            int iconSize = Math.round(radius * 1.15f);
+            int half = iconSize / 2;
+            int centerX = Math.round(cx);
+            int centerY = Math.round(cy);
+            icon.setBounds(centerX - half, centerY - half, centerX + half, centerY + half);
+            icon.draw(canvas);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = event.getRawX();
+                    downY = event.getRawY();
+                    startX = floatingBallParams != null ? floatingBallParams.x : 0;
+                    startY = floatingBallParams != null ? floatingBallParams.y : 0;
+                    dragging = false;
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    float dx = event.getRawX() - downX;
+                    float dy = event.getRawY() - downY;
+                    float slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+                    if (!dragging && dx * dx + dy * dy > slop * slop) dragging = true;
+                    if (dragging) moveBallTo(startX + Math.round(dx), startY + Math.round(dy));
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    if (dragging) {
+                        if (floatingBallParams != null && floatingBallDisplay != null) {
+                            saveBallPosition(floatingBallDisplay.getDisplayId(),
+                                    floatingBallParams.x, floatingBallParams.y);
+                        }
+                    } else {
+                        restoreFromBall();
+                    }
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    if (dragging && floatingBallParams != null && floatingBallDisplay != null) {
+                        saveBallPosition(floatingBallDisplay.getDisplayId(),
+                                floatingBallParams.x, floatingBallParams.y);
+                    }
+                    return true;
+                default:
+                    return super.onTouchEvent(event);
+            }
+        }
+
+        private void moveBallTo(int x, int y) {
+            if (floatingBallParams == null || floatingBallManager == null || floatingBall == null) return;
+            int maxX = Math.max(0, floatingBallDisplayWidth - floatingBallParams.width);
+            int maxY = Math.max(0, floatingBallDisplayHeight - floatingBallParams.height);
+            x = Math.max(0, Math.min(maxX, x));
+            y = Math.max(0, Math.min(maxY, y));
+            if (x == floatingBallParams.x && y == floatingBallParams.y) return;
+            floatingBallParams.x = x;
+            floatingBallParams.y = y;
+            try {
+                floatingBallManager.updateViewLayout(floatingBall, floatingBallParams);
+            } catch (RuntimeException detached) {
+                // The overlay was removed while the drag was finishing.
+            }
+        }
+    }
+
+    private final class CornerGrip extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final RectF oval = new RectF();
+        private float downX;
+        private float downY;
+        private int startWidth;
+        private int startHeight;
+
+        CornerGrip(Context context) {
+            super(context);
+            setContentDescription("拖动调整悬浮窗口大小");
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float density = getResources().getDisplayMetrics().density;
+            float inset = floatingGripInset();
+            float stroke = FLOATING_GRIP_STROKE_DP * density;
+            float right = getWidth() - inset;
+            float bottom = getHeight() - inset;
+            float radius = BrowserDeck.dp(getContext(), FLOATING_CORNER_RADIUS_DP);
+            float horizontalTail = 14 * density;
+            float verticalTail = 16 * density;
+            path.reset();
+            path.moveTo(right - radius - horizontalTail, bottom);
+            path.lineTo(right - radius, bottom);
+            oval.set(right - radius * 2, bottom - radius * 2, right, bottom);
+            path.arcTo(oval, 90, -90);
+            path.lineTo(right, bottom - radius - verticalTail);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(stroke);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+            paint.setColor(0xff7f8994);
+            canvas.drawPath(path, paint);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = event.getRawX();
+                    downY = event.getRawY();
+                    if (floatingParams != null) {
+                        startWidth = floatingParams.width;
+                        startHeight = floatingParams.height;
+                    }
+                    if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    resizeBy(event.getRawX() - downX, event.getRawY() - downY);
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+                    return true;
+                default:
+                    return super.onTouchEvent(event);
+            }
+        }
+
+        private void resizeBy(float dx, float dy) {
+            if (floatingParams == null || floatingWindowManager == null || floatingShell == null) return;
+            float density = floatingDensity > 0
+                    ? floatingDensity : getResources().getDisplayMetrics().density;
+            int chromeW = floatingShadow() * 2;
+            int chromeH = floatingShadow() * 2 + floatingTopZone();
+            int maxWContent = Math.max(1, floatingDisplayWidth - chromeW);
+            int maxHContent = Math.max(1, floatingDisplayHeight - chromeH);
+            int minW = BrowserDeck.dp(BrowserActivity.this,
+                    Math.min(500, (int) Math.floor(maxWContent / density))) + chromeW;
+            int minH = BrowserDeck.dp(BrowserActivity.this,
+                    Math.min(240, (int) Math.floor(maxHContent / density))) + chromeH;
+            int maxW = Math.max(minW, floatingDisplayWidth - floatingParams.x);
+            int maxH = Math.max(minH, floatingDisplayHeight - floatingParams.y);
+            int width = Math.max(minW, Math.min(maxW, Math.round(startWidth + dx)));
+            int height = Math.max(minH, Math.min(maxH, Math.round(startHeight + dy)));
+            if (width == floatingParams.width && height == floatingParams.height) return;
+            floatingParams.width = width;
+            floatingParams.height = height;
+            floatingWidthDp = Math.round((width - chromeW) / density);
+            floatingHeightDp = Math.round((height - chromeH) / density);
+            try {
+                floatingWindowManager.updateViewLayout(floatingShell, floatingParams);
+            } catch (RuntimeException detached) {
+                // The overlay was removed while the drag was finishing.
+            }
+        }
+    }
+
+    private final class MoveHandle extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private float downX;
+        private float downY;
+        private int startX;
+        private int startY;
+
+        MoveHandle(Context context) {
+            super(context);
+            setContentDescription("拖动移动悬浮窗口");
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float density = getResources().getDisplayMetrics().density;
+            float pillWidth = Math.min(getWidth() - 8 * density, 44 * density);
+            float pillHeight = 6 * density;
+            float left = (getWidth() - pillWidth) / 2f;
+            float top = (getHeight() - pillHeight) / 2f;
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0xff7f8994);
+            canvas.drawRoundRect(left, top, left + pillWidth, top + pillHeight,
+                    pillHeight / 2f, pillHeight / 2f, paint);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = event.getRawX();
+                    downY = event.getRawY();
+                    if (floatingParams != null) {
+                        startX = floatingParams.x;
+                        startY = floatingParams.y;
+                    }
+                    if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    moveBy(event.getRawX() - downX, event.getRawY() - downY);
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+                    return true;
+                default:
+                    return super.onTouchEvent(event);
+            }
+        }
+
+        private void moveBy(float dx, float dy) {
+            if (floatingParams == null || floatingWindowManager == null || floatingShell == null) return;
+            int maxX = Math.max(0, floatingDisplayWidth - floatingParams.width);
+            int maxY = Math.max(0, floatingDisplayHeight - floatingParams.height);
+            int x = Math.max(0, Math.min(maxX, Math.round(startX + dx)));
+            int y = Math.max(0, Math.min(maxY, Math.round(startY + dy)));
+            if (x == floatingParams.x && y == floatingParams.y) return;
+            floatingParams.x = x;
+            floatingParams.y = y;
+            try {
+                floatingWindowManager.updateViewLayout(floatingShell, floatingParams);
+            } catch (RuntimeException detached) {
+                // The overlay was removed while the drag was finishing.
+            }
+        }
     }
 
     private void moveBrowserTo(Display target) {
@@ -840,6 +1671,7 @@ public final class BrowserActivity extends Activity implements DisplayManager.Di
         ActivityOptions options = ActivityOptions.makeBasic().setLaunchDisplayId(target.getDisplayId());
         try {
             startActivity(intent, options.toBundle());
+            browserDisplayId = target.getDisplayId();
             hideSingleControls();
         } catch (SecurityException | IllegalArgumentException unavailable) {
             Toast.makeText(this, "无法切换屏幕，请检查 Thor 的副屏是否开启", Toast.LENGTH_SHORT).show();
@@ -856,17 +1688,33 @@ public final class BrowserActivity extends Activity implements DisplayManager.Di
         if (Build.VERSION.SDK_INT >= 29) {
             RoleManager roles = getSystemService(RoleManager.class);
             if (roles != null && roles.isRoleAvailable(RoleManager.ROLE_BROWSER) && !isSystemBrowser()) {
-                startActivityForResult(roles.createRequestRoleIntent(RoleManager.ROLE_BROWSER), 91);
+                startActivityForResult(roles.createRequestRoleIntent(RoleManager.ROLE_BROWSER),
+                        REQUEST_DEFAULT_BROWSER);
                 return;
             }
         }
-        startActivityForResult(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS), 91);
+        startActivityForResult(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS),
+                REQUEST_DEFAULT_BROWSER);
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == 91) handler.post(this::showSettings);
+        if (requestCode == REQUEST_DEFAULT_BROWSER) {
+            handler.post(this::showSettings);
+        } else if (requestCode == REQUEST_OVERLAY) {
+            if (Settings.canDrawOverlays(this)) {
+                if (pendingCollapse) {
+                    pendingCollapse = false;
+                    collapseToBallNow();
+                } else {
+                    enterFloatingMode();
+                }
+            } else {
+                pendingCollapse = false;
+                Toast.makeText(this, "未允许显示在其他应用上层，无法使用悬浮功能", Toast.LENGTH_SHORT).show();
+            }
+        }
     }
 
     void setSearchEngine(BrowserData.SearchEngine engine) {
@@ -1131,15 +1979,16 @@ public final class BrowserActivity extends Activity implements DisplayManager.Di
     }
 
     void deleteBookmarkFolder(String folder) {
-        new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(dialogContext())
                 .setTitle("删除文件夹")
                 .setMessage("「" + folder + "」中的书签将移到「未分类」。")
                 .setNegativeButton("取消", null)
-                .setPositiveButton("删除", (dialog, which) -> {
+                .setPositiveButton("删除", (d, which) -> {
                     if (bookmarks.deleteFolder(folder)) bookmarkFolder = "";
                     showBookmarks();
                 })
-                .show();
+                .create();
+        showDialog(dialog);
     }
 
     void editBookmark(BookmarkLibrary.Entry entry) {
@@ -1162,7 +2011,7 @@ public final class BrowserActivity extends Activity implements DisplayManager.Di
         input.selectAll();
         LinearLayout form = bookmarkForm();
         form.addView(input);
-        AlertDialog dialog = new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(dialogContext())
                 .setTitle(title)
                 .setView(form)
                 .setNegativeButton("取消", null)
@@ -1183,6 +2032,21 @@ public final class BrowserActivity extends Activity implements DisplayManager.Di
         });
         input.requestFocus();
         dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        showDialog(dialog);
+    }
+
+    private Context dialogContext() {
+        if (floating && floatingWindowContext != null) {
+            return new ContextThemeWrapper(floatingWindowContext,
+                    android.R.style.Theme_DeviceDefault_Light_Dialog_Alert);
+        }
+        return this;
+    }
+
+    private void showDialog(AlertDialog dialog) {
+        if (floating && floatingWindowContext != null) {
+            dialog.getWindow().setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY);
+        }
         dialog.show();
     }
 
@@ -1204,54 +2068,18 @@ public final class BrowserActivity extends Activity implements DisplayManager.Di
         return form;
     }
 
-    void showSystemInput(String initialValue) {
-        EditText input = new EditText(this);
-        input.setSingleLine(true);
-        input.setHint("网址或搜索词");
-        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        input.setImeOptions(EditorInfo.IME_ACTION_GO | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        input.setText(initialValue);
-        input.selectAll();
-        FrameLayout container = new FrameLayout(this);
-        int padding = BrowserDeck.dp(this, 20);
-        container.setPadding(padding, 0, padding, 0);
-        container.addView(input, new FrameLayout.LayoutParams(-1, -2));
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("输入网址或搜索词")
-                .setView(container)
-                .setNegativeButton("取消", null)
-                .setPositiveButton("前往", null)
-                .create();
-        dialog.setOnShowListener(ignored -> {
-            Runnable submit = () -> {
-                String value = input.getText().toString();
-                if (value.trim().isEmpty()) {
-                    input.setError("请输入网址或搜索词");
-                    return;
-                }
-                dialog.dismiss();
-                open(value);
-            };
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> submit.run());
-            input.setOnEditorActionListener((view, action, event) -> {
-                if (action != EditorInfo.IME_ACTION_GO) return false;
-                submit.run();
-                return true;
-            });
-        });
-        input.requestFocus();
-        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
-        dialog.show();
-    }
-
     private void backAction() {
         if (deck.dismissPanel()) return;
+        if (deck.blurAddress()) return;
         if (data.singleScreen() && singleControlsOpen) {
             hideSingleControls();
             return;
         }
         if (!currentTab().home) goBack();
-        else finish();
+        else {
+            if (floating) exitFloatingMode(false);
+            finish();
+        }
     }
 
     @Override

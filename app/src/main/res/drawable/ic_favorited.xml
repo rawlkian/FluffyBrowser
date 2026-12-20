@@ -16,7 +16,7 @@
                 android:type="linear" />
         </aapt:attr>
     </path>
-    <path android:pathData="M12,3.5L14.75,9L21,9.9L16.5,14.25L17.6,20.4L12,17.5L6.4,20.4L7.5,14.25L3,9.9L9.25,9Z" android:fillColor="#FFF1AE" android:strokeColor="#FFFFFF"
+    <path android:pathData="M12,3.5L14.75,9L21,9.9L16.5,14.25L17.6,20.4L12,17.5L6.4,20.4L7.5,14.25L3,9.9L9.25,9Z" android:fillColor="#FFD45C" android:strokeColor="#FFFFFF"
         android:strokeLineCap="round" android:strokeLineJoin="round" android:strokeWidth="2.05" />
 
 </vector>
