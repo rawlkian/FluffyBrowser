@@ -1,7 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- The Thor's Android 13 build hides installed handlers for arbitrary schemes
          with a wildcard queries entry. Check the concrete URI at runtime. -->
@@ -40,22 +39,5 @@
                 <data android:scheme="dualbrowser" android:host="open" />
             </intent-filter>
         </activity>
-        <activity
-            android:name=".FileActivity"
-            android:icon="@drawable/ic_files_folder"
-            android:label="双屏文件"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
-            android:exported="true"
-            android:screenOrientation="landscape">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
-        <provider
-            android:name=".FileShareProvider"
-            android:authorities="${applicationId}.files"
-            android:exported="false"
-            android:grantUriPermissions="true" />
     </application>
 </manifest>
